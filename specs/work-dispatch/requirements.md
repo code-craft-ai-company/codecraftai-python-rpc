@@ -89,9 +89,9 @@ a burst of inbound callbacks can be served concurrently without hand-managing th
 3. THE LooperPool SHALL provide a `start_pool` method that starts `min_loopers` workers named
    `<group>-<n>` and returns after all of them have entered their work loops.
 4. WHEN `start_pool` is called on a running pool, THE LooperPool SHALL raise `LooperError`.
-5. WHEN `push_work` or `push_work_packets` leaves more than the high-water mark of packets
-   queued and fewer than `max_loopers` workers exist, THE LooperPool SHALL start one additional
-   worker.
+5. WHEN `push_work` or `push_work_packets` finds no idle worker (more unfinished packets than
+   workers) or leaves more than the high-water mark of packets queued, and fewer than
+   `max_loopers` workers exist, THE LooperPool SHALL start one additional worker.
 6. WHEN `push_work` or `push_work_packets` is called before `start_pool` or after `shutdown`,
    THE LooperPool SHALL raise `LooperError`.
 7. THE LooperPool SHALL provide a `shutdown` method that refuses further work, shuts the queue

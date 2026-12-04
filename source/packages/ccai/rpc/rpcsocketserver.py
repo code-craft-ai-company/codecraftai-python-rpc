@@ -12,15 +12,17 @@ __credits__ = []
 
 from typing import Callable, Dict, Optional, Tuple
 
+import errno
 import logging
 import socket
 import threading
+import time
 import uuid
 
 from ccai.rpc.aspects import AspectsRpc, DEFAULT_RPC_ASPECTS
 from ccai.rpc.endpoints import Endpoint, ServiceEndpoint
 from ccai.rpc.errors import SessionError
-from ccai.rpc.core.protocol.constants import DEFAULT_MAX_MESSAGE_SIZE
+from ccai.rpc.core.protocol.constants import DEFAULT_MAX_MESSAGE_SIZE, PRE_HELLO_MAX_MESSAGE_SIZE
 from ccai.rpc.core.session.server import DuplexServerSession
 from ccai.rpc.core.transport.base import Transport
 from ccai.rpc.core.transport.socketio import DuplexSocketIO
@@ -29,14 +31,27 @@ Authenticator = Callable[[bytes, Tuple[str, int]], Optional[str]]
 
 _live_servers = set()
 
+# How long the accept loop pauses after accept() fails while serving; descriptor exhaustion gets a longer pause.
+ACCEPT_RETRY_SECONDS = 0.1
+ACCEPT_RETRY_EXHAUSTED_SECONDS = 0.5
+_DESCRIPTOR_EXHAUSTION = {errno.EMFILE, errno.ENFILE, errno.ENOBUFS, errno.ENOMEM}
+
 
 class RpcSocketServer:
+    """
+        Accepts connections and runs one :class:`DuplexServerSession` per connection. Each accepted connection is
+        upgraded (when an upgrader is given) on its own thread, bounded by the aspects' ``connection_timeout``;
+        the peer must complete HELLO within the same timeout, and frames before HELLO are limited to
+        ``PRE_HELLO_MAX_MESSAGE_SIZE``. ``max_sessions``, when given, caps the number of connections being set up
+        or served at once; connections beyond it are closed as they are accepted.
+    """
 
     def __init__(self, service: object, endpoint: Endpoint, backlog: int = 16, aspects: AspectsRpc = DEFAULT_RPC_ASPECTS,
                  upgrader: Optional[Callable[[Transport], None]] = None, authenticator: Optional[Authenticator] = None,
                  on_session: Optional[Callable[[DuplexServerSession], None]] = None,
                  on_session_closed: Optional[Callable[[DuplexServerSession, BaseException], None]] = None,
-                 service_name: Optional[str] = None, max_message_size: int = DEFAULT_MAX_MESSAGE_SIZE) -> None:
+                 service_name: Optional[str] = None, max_message_size: int = DEFAULT_MAX_MESSAGE_SIZE,
+                 max_sessions: Optional[int] = None) -> None:
         self._service = service
         self._endpoint = (endpoint[0], int(endpoint[1]))
         self._backlog = backlog
@@ -47,6 +62,8 @@ class RpcSocketServer:
         self._on_session_closed = on_session_closed
         self._service_name = service_name or type(service).__name__
         self._max_message_size = max_message_size
+        self._max_sessions = max_sessions
+        self._handshaking = 0
         self._listen_sock: Optional[socket.socket] = None
         self._bound: Optional[Endpoint] = None
         self._sessions: Dict[uuid.UUID, DuplexServerSession] = {}
@@ -125,30 +142,76 @@ class RpcSocketServer:
         return
 
     def _accept_loop(self) -> None:
+        last_logged = None
         while self._serving:
             try:
                 client_sock, addr = self._listen_sock.accept()
-            except OSError:
+            except OSError as err:
+                if not self._serving:
+                    break       # stop() closed the listening socket
+                # A transient failure (descriptor limit, aborted connection, no buffers) must not end the loop.
+                now = time.monotonic()
+                if last_logged is None or now - last_logged >= self._aspects.retry_logging_interval:
+                    last_logged = now
+                    self.logger.warning("accept() on %s failed, retrying: %s", self._bound, err)
+                time.sleep(ACCEPT_RETRY_EXHAUSTED_SECONDS if err.errno in _DESCRIPTOR_EXHAUSTION else ACCEPT_RETRY_SECONDS)
+                continue
+            if not self._serving:
+                self._close_socket(client_sock)      # the wake-up connection made by stop()
                 break
-            try:
-                self._accept(client_sock, addr)
-            except Exception:  # noqa: BLE001
-                self.logger.exception("failed to start a session for %s", addr)
-                try:
-                    client_sock.close()
-                except OSError:
-                    # Best-effort cleanup; the session start failure was already logged above and a failure
-                    # to close the rejected socket must not stop the accept loop.
-                    pass
+            with self._lock:
+                in_use = len(self._sessions) + self._handshaking
+                refuse = self._max_sessions is not None and in_use >= self._max_sessions
+                if not refuse:
+                    self._handshaking += 1
+            if refuse:
+                self.logger.warning("refusing connection from %s: %d of max_sessions=%d in use", addr, in_use, self._max_sessions)
+                self._close_socket(client_sock)
+                continue
+            threading.Thread(target=self._handshake, args=(client_sock, addr),
+                             name="rpc-server-handshake-{}".format(self._bound[1]), daemon=True).start()
+        return
+
+    def _handshake(self, client_sock: socket.socket, addr) -> None:
+        """
+            Runs on a per-connection thread: upgrades the connection and starts its session, so a slow or silent
+            peer never holds up the accept loop.
+
+            :param client_sock: The accepted socket.
+            :param addr: The peer address, for the log.
+        """
+        try:
+            self._accept(client_sock, addr)
+        except Exception:  # noqa: BLE001
+            self.logger.exception("failed to start a session for %s", addr)
+            self._close_socket(client_sock)
+        finally:
+            with self._lock:
+                self._handshaking -= 1
+        return
+
+    @staticmethod
+    def _close_socket(client_sock: socket.socket) -> None:
+        try:
+            client_sock.close()
+        except OSError:
+            # Best-effort cleanup; the reason the connection is dropped was already logged and a failure to
+            # close the rejected socket must not stop the accept loop.
+            pass
         return
 
     def _accept(self, client_sock: socket.socket, addr) -> None:
-        transport = DuplexSocketIO(client_sock, receive_timeout=0.5, max_message_size=self._max_message_size)
+        transport = DuplexSocketIO(client_sock, receive_timeout=0.5, max_message_size=min(self._max_message_size, PRE_HELLO_MAX_MESSAGE_SIZE),
+                                   handshake_timeout=self._aspects.connection_timeout)
         if self._upgrader is not None:
             self._upgrader(transport)
         session = DuplexServerSession(transport, aspects=self._aspects, service=self._service, authenticator=self._authenticator,
-                                      on_closed=self._session_closed, on_hello=self._session_ready)
+                                      on_closed=self._session_closed, on_hello=self._session_ready,
+                                      post_hello_max_message_size=self._max_message_size)
         with self._lock:
+            if not self._serving:
+                transport.close()
+                return
             self._sessions[session.session_id] = session
         session.start()
         return

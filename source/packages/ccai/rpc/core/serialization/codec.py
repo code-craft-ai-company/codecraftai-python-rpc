@@ -35,6 +35,16 @@ ReferenceResolver = Callable[[ReferencePlaceholder], object]
 # Exception types are resolved only from modules already loaded in this process; decoding never imports.
 _PRELOADED_EXCEPTION_MODULES = {"builtins": builtins, "ccai.errors.exceptions": _ccai_exceptions}
 
+# A peer may only make this process raise ordinary errors, plus the suite's SemanticError and ConfigurationError,
+# which are never downgraded. SystemExit, KeyboardInterrupt, GeneratorExit and other BaseException types named by
+# a peer arrive as RemoteError instead.
+_REBUILDABLE_EXCEPTION_BASES = (Exception, _ccai_exceptions.SemanticError, _ccai_exceptions.ConfigurationError)
+
+# Lengths, counts and every other varint fit in 10 bytes (70 bits). An INT value may be longer so that large
+# Python ints still travel, but it is bounded so a hostile peer cannot make decoding take quadratic time.
+MAX_VARINT_BYTES = 10
+MAX_INT_VARINT_BYTES = 1024
+
 
 def _write_varint(out: bytearray, value: int) -> None:
     if value < 0:
@@ -49,12 +59,15 @@ def _write_varint(out: bytearray, value: int) -> None:
             return
 
 
-def _read_varint(data: bytes, pos: int):
+def _read_varint(data: bytes, pos: int, max_bytes: int = MAX_VARINT_BYTES):
     shift = 0
     result = 0
+    start = pos
     while True:
         if pos >= len(data):
             raise SerializationError("truncated varint")
+        if pos - start >= max_bytes:
+            raise SerializationError("varint is longer than the limit of {} bytes".format(max_bytes))
         byte = data[pos]
         pos += 1
         result |= (byte & 0x7F) << shift
@@ -107,9 +120,17 @@ class Encoder:
             self._tag(Tag.TRUE)
         elif value is False:
             self._tag(Tag.FALSE)
+        elif isinstance(value, enum.Enum) and registry.enum_tag_for(type(value)) is not None:
+            self._tag(Tag.ENUM)
+            self._str(registry.enum_tag_for(type(value)))
+            self._str(value.name)
         elif isinstance(value, int) and not isinstance(value, enum.Enum):
             self._tag(Tag.INT)
+            start = len(out)
             _write_varint(out, _zigzag(value))
+            if len(out) - start > MAX_INT_VARINT_BYTES:
+                raise SerializationError("int is too large for the wire, limit is {} varint bytes (at {})".format(
+                    MAX_INT_VARINT_BYTES, path))
         elif isinstance(value, float):
             self._tag(Tag.FLOAT)
             out.extend(struct.pack("!d", value))
@@ -120,16 +141,20 @@ class Encoder:
             self._tag(Tag.BYTES)
             self._bytes(bytes(value))
         elif isinstance(value, ByValue):
-            self._encode(value.instance, depth, path)
+            if is_by_ref_type(value.instance):
+                # the explicit wrapper overrides the class's by-reference default
+                tag = registry.flattenable_tag_for(type(value.instance))
+                if tag is None:
+                    raise SerializationError("type '{}' is wrapped as ByValue but is not registered as flattenable (at {})".format(
+                        type(value.instance).__name__, path))
+                self._flattenable(value.instance, tag, depth, path)
+            else:
+                self._encode(value.instance, depth, path)
         elif isinstance(value, ByRef) or is_by_ref_type(value) or getattr(type(value), PROXY_MARKER, False):
             self._reference(value.instance if isinstance(value, ByRef) else value, path)
         elif isinstance(value, enum.Enum):
-            tag = registry.enum_tag_for(type(value))
-            if tag is None:
-                raise SerializationError("enum type '{}' is not registered (at {})".format(type(value).__name__, path))
-            self._tag(Tag.ENUM)
-            self._str(tag)
-            self._str(value.name)
+            # registered enums were encoded above; str/float/bytes mixin members travel as their value
+            raise SerializationError("enum type '{}' is not registered (at {})".format(type(value).__name__, path))
         elif isinstance(value, (list, tuple, set, frozenset)):
             tag = {list: Tag.LIST, tuple: Tag.TUPLE, set: Tag.SET, frozenset: Tag.FROZENSET}[type(value) if type(value) in (list, tuple, set, frozenset) else (list if isinstance(value, list) else tuple if isinstance(value, tuple) else set if isinstance(value, set) else frozenset)]
             self._tag(tag)
@@ -166,10 +191,7 @@ class Encoder:
         else:
             tag = registry.flattenable_tag_for(type(value))
             if tag is not None:
-                self._tag(Tag.FLATTENABLE)
-                self._str(tag)
-                flat = value.flatten()
-                self._encode(flat, depth + 1, "{}<{}>".format(path, tag))
+                self._flattenable(value, tag, depth, path)
             elif self._known_lookup is not None and self._known_lookup(value) is not None:
                 # an object this session already handed out by reference travels as that reference
                 self._placeholder(self._known_lookup(value))
@@ -177,6 +199,13 @@ class Encoder:
                 raise SerializationError(
                     "type '{}' cannot be sent by value; wrap it as ByRef or ByValue, or register it (at {})".format(
                         type(value).__name__, path))
+        return
+
+    def _flattenable(self, value: object, tag: str, depth: int, path: str) -> None:
+        self._tag(Tag.FLATTENABLE)
+        self._str(tag)
+        flat = value.flatten()
+        self._encode(flat, depth + 1, "{}<{}>".format(path, tag))
         return
 
     def _reference(self, obj: object, path: str) -> None:
@@ -241,8 +270,8 @@ class Decoder:
         self._pos += count
         return chunk
 
-    def _varint(self) -> int:
-        value, self._pos = _read_varint(self._data, self._pos)
+    def _varint(self, max_bytes: int = MAX_VARINT_BYTES) -> int:
+        value, self._pos = _read_varint(self._data, self._pos, max_bytes)
         return value
 
     def _bytes(self) -> bytes:
@@ -266,7 +295,7 @@ class Decoder:
         if tag == Tag.FALSE:
             return False
         if tag == Tag.INT:
-            return _unzigzag(self._varint())
+            return _unzigzag(self._varint(MAX_INT_VARINT_BYTES))
         if tag == Tag.FLOAT:
             return struct.unpack("!d", self._take(8))[0]
         if tag == Tag.STR:
@@ -307,7 +336,7 @@ class Decoder:
             data = self._value(depth + 1)
             return cls.unflatten(data)
         if tag == Tag.EXCEPTION:
-            return self._exception()
+            return self._exception(depth)
         if tag == Tag.REFERENCE:
             ref_id = uuid.UUID(bytes=self._take(16))
             session_id = uuid.UUID(bytes=self._take(16))
@@ -318,13 +347,31 @@ class Decoder:
             return self._resolver(placeholder)
         raise SerializationError("unhandled value tag {}".format(tag))
 
-    def _exception(self) -> BaseException:
+    def _exception(self, depth: int) -> BaseException:
         type_name = self._str()
         message = self._str()
         args_bytes = self._bytes()
         tb_text = self._str()
-        exc = _build_exception(type_name, message, args_bytes, tb_text, self._resolver)
+        args = self._exception_args(args_bytes, depth)
+        exc = _build_exception(type_name, message, args, tb_text)
         return exc
+
+    def _exception_args(self, args_bytes: bytes, depth: int) -> Optional[tuple]:
+        """
+            Decodes the args tuple the encoder attached to an exception. Returns None when the sender could
+            not encode them (empty bytes) or they do not decode here, so the exception is rebuilt from its
+            message alone, as it was before args travelled.
+        """
+        if not args_bytes:
+            return None
+        nested = Decoder(args_bytes, self._resolver)
+        try:
+            args = nested._value(depth + 1)
+        except SerializationError:
+            return None
+        if nested._pos != len(args_bytes) or not isinstance(args, tuple):
+            return None
+        return args
 
 
 def _resolve_exception_type(type_name: str):
@@ -337,15 +384,20 @@ def _resolve_exception_type(type_name: str):
         obj = getattr(obj, part, None)
         if obj is None:
             return None
-    if isinstance(obj, type) and issubclass(obj, BaseException):
+    if isinstance(obj, type) and issubclass(obj, _REBUILDABLE_EXCEPTION_BASES):
         return obj
     return None
 
 
-def _build_exception(type_name: str, message: str, args_bytes: bytes, tb_text: str, resolver) -> BaseException:
+def _build_exception(type_name: str, message: str, args: Optional[tuple], tb_text: str) -> BaseException:
     cls = _resolve_exception_type(type_name)
     exc = None
-    if cls is not None:
+    if cls is not None and args is not None:
+        try:
+            exc = cls(*args)
+        except Exception:
+            exc = None
+    if cls is not None and exc is None:
         try:
             exc = cls(message)
         except Exception:

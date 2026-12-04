@@ -17,6 +17,8 @@ MIN_SUPPORTED_VERSION = 1
 HEADER_SIZE = 24
 FRAME_SIZE_BYTES = 8
 DEFAULT_MAX_MESSAGE_SIZE = 64 * 1024 * 1024
+# The largest frame a server accepts from a peer that has not completed HELLO.
+PRE_HELLO_MAX_MESSAGE_SIZE = 64 * 1024
 
 
 class MessageType(IntEnum):

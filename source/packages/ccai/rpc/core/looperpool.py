@@ -12,18 +12,23 @@ __credits__ = []
 
 from typing import List, Optional, Sequence, Type
 
+import logging
 import threading
 
 from ccai.rpc.errors import LooperError
 from ccai.rpc.core.looper import Looper
 from ccai.rpc.core.looperqueue import LooperQueue
 
+logger = logging.getLogger("ccai.rpc.dispatch")
+
 
 class LooperPool:
     """
         Owns one :class:`LooperQueue` and a growable set of loopers. ``start_pool`` starts
-        ``min_loopers``; each push that leaves more than ``highwater`` packets queued starts one more
-        looper up to ``max_loopers``. The pool never shrinks; ``shutdown`` is how workers exit.
+        ``min_loopers``; each push that finds no idle worker, or that leaves more than ``highwater``
+        packets queued, starts one more looper up to ``max_loopers``. A looper whose thread is ended by a
+        BaseException escaping ``loop`` is replaced while the pool runs. The pool never shrinks;
+        ``shutdown`` is how workers exit.
     """
 
     def __init__(self, looper_type: Type[Looper], group_name: str = "looper", min_loopers: int = 2,
@@ -42,6 +47,7 @@ class LooperPool:
         self._queue = LooperQueue()
         self._lock = threading.RLock()
         self._loopers: List[Looper] = []
+        self._looper_serial = 0
         self._running = False
         self._started = False
         return
@@ -121,16 +127,36 @@ class LooperPool:
         return
 
     def _grow_if_needed(self, depth: int) -> None:
-        if depth > self._highwater:
-            with self._lock:
-                if self._running and len(self._loopers) < self._max_loopers:
-                    self._locked_start_looper()
+        with self._lock:
+            if not self._running or len(self._loopers) >= self._max_loopers:
+                return
+            # More unfinished packets than workers means every worker is busy and a packet is waiting.
+            no_idle_worker = self._queue.unfinished > len(self._loopers)
+            if no_idle_worker or depth > self._highwater:
+                self._locked_start_looper()
+        return
+
+    def _looper_exited_abnormally(self, looper: Looper) -> None:
+        """
+            Runs on the thread of a looper that a BaseException is ending: drops it from the pool and, while the
+            pool runs, starts a replacement so the pool keeps its workers.
+
+            :param looper: The looper whose thread is exiting.
+        """
+        with self._lock:
+            if looper in self._loopers:
+                self._loopers.remove(looper)
+            if self._running:
+                logger.error("LooperPool %s: worker %s is exiting on a BaseException; starting a replacement",
+                             self._group_name, looper.name)
+                self._locked_start_looper()
         return
 
     def _locked_start_looper(self) -> None:
-        index = len(self._loopers) + 1
-        looper_name = "{}-{}".format(self._group_name, index)
+        self._looper_serial += 1
+        looper_name = "{}-{}".format(self._group_name, self._looper_serial)
         looper = self._looper_type(self._queue, name=looper_name, group=self._group_name, daemon=self._daemon, **self._looper_kwargs)
+        looper.set_abnormal_exit_callback(self._looper_exited_abnormally)
         looper.start()
         self._loopers.append(looper)
         return

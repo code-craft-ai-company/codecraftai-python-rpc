@@ -78,7 +78,8 @@ class RpcSocketClient(Generic[ServiceProtocol]):
                 if attempt < aspects.max_attempts:
                     time.sleep(aspects.completion_interval)
                 continue
-            transport = DuplexSocketIO(sock, receive_timeout=0.5, max_message_size=self._max_message_size)
+            transport = DuplexSocketIO(sock, receive_timeout=0.5, max_message_size=self._max_message_size,
+                                       handshake_timeout=aspects.connection_timeout)
             if self._upgrader is not None:
                 self._upgrader(transport)
             session = DuplexClientSession(transport, aspects=self._aspects, credential=self._credential, context=self._context)

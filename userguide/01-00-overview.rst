@@ -32,7 +32,8 @@ Core pieces (``ccai.rpc``)
 - ``ccai.rpc.core.looperqueue.LooperQueue``, ``ccai.rpc.core.looper.Looper`` and
   ``ccai.rpc.core.looperpool.LooperPool`` - the thread pool primitives.  A ``Looper`` subclass
   overrides ``loop`` to process one work packet; a ``LooperPool`` grows the number of loopers
-  between ``min_loopers`` and ``max_loopers`` as the queue depth passes ``highwater``.
+  between ``min_loopers`` and ``max_loopers`` when work arrives and no looper is idle, or the queue
+  depth passes ``highwater``.
 - ``ccai.rpc.core.proxy`` - ``ByRef`` and ``ByValue``, the owner-side reference table with leases, and
   ``RemoteProxy``; ``ccai.rpc.core.flattenable.Flattenable`` is the protocol a by-value object implements.
 - ``ccai.rpc.aspects.AspectsRpc`` - every tunable in one frozen object, with per-proxy views and a
