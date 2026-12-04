@@ -150,6 +150,7 @@ class DuplexSessionBase:
         self._running = False
         self._closing = False
         self._closed = False
+        self._receive_stopped = False                         # set when no further inbound frame may be read
         self._closed_event = threading.Event()
         self._close_reason: Optional[BaseException] = None
         self._waiters: Dict[uuid.UUID, Waiter] = {}
@@ -594,7 +595,7 @@ class DuplexSessionBase:
     def _receive_loop(self, gate: threading.Event) -> None:
         gate.set()
         reason = None
-        while self._running and not self._closing:
+        while self._running and not self._closing and not self._receive_stopped:
             try:
                 frame = self._transport.receive_frame()
             except TimeoutError:
@@ -642,8 +643,21 @@ class DuplexSessionBase:
         if header.mcode == RequestCode.HELLO:
             self._handle_hello_frame(frame, header)
             return
+        if not self._admit_request(header):
+            return
         self._pool.push_work(frame)
         return
+
+    def _admit_request(self, header: MessageHeader) -> bool:
+        """
+            Decides, on the receive thread, whether a request other than HELLO or PING may be dispatched. The
+            base session admits every request; the server session admits requests only after a completed HELLO.
+
+            :param header: The header of the inbound request frame.
+
+            :returns: True when the frame may be handed to the dispatch pool, False when it was refused.
+        """
+        return True
 
     def _handle_hello_frame(self, frame: bytes, header: MessageHeader) -> None:
         raise ProtocolError("unexpected HELLO on a {} session".format(self.role))
