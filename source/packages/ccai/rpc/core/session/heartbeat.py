@@ -58,6 +58,7 @@ class HeartbeatMonitor:
                 session.send_notification(RequestPing())
             except Exception:  # noqa: BLE001
                 pass
+        session.expire_overdue_futures()
         if now - self._last_sweep >= aspects.lease_duration / 2:
             self._last_sweep = now
             session.sweep_leases()
@@ -70,7 +71,7 @@ class HeartbeatMonitor:
     def _renew(self, ref_ids) -> None:
         session = self._session
         try:
-            future = session.send_request_async(RequestRenew(ref_ids=tuple(ref_ids)))
+            future = session.send_request_async(RequestRenew(ref_ids=tuple(ref_ids)), timeout=session.aspects.completion_timeout)
         except Exception:  # noqa: BLE001
             return
 

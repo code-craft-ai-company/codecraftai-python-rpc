@@ -11,10 +11,20 @@ __author__ = "Myron Walker"
 __copyright__ = "Copyright 2025, Code Craft AI LLC"
 __credits__ = []
 
+import threading
 import time
 
+from ccai.errors.exceptions import ConfigurationError, SemanticError
+
 from ccai.rpc.aspects import LoggingPattern
-from ccai.rpc.errors import CancelledError, LeaseExpiredError, ProtocolError, UnauthorizedError, UnknownReferenceError
+from ccai.rpc.errors import (
+    CancelledError,
+    LeaseExpiredError,
+    ProtocolError,
+    SessionClosedError,
+    UnauthorizedError,
+    UnknownReferenceError,
+)
 from ccai.rpc.core.dispatch.context import CallContext, set_call_context
 from ccai.rpc.core.looper import Looper
 from ccai.rpc.core.protocol.constants import ExceptionCode, RequestCode
@@ -100,18 +110,49 @@ class DispatchLooper(Looper):
             if isinstance(err, (UnknownReferenceError, LeaseExpiredError)) or (isinstance(err, AttributeError) and "refused" in str(err)):
                 session.logger.warning("refused %s '%s' from %s (%s): %s", RequestCode(code).name, context.callable_name,
                                        session.peer_identity or session.peer_session_id, session.remote_address, err)
-            if notify:
-                session.logger.warning("one-way request %s '%s' raised: %s", RequestCode(code).name, context.callable_name, err)
-            else:
-                exc_code = {UnknownReferenceError: ExceptionCode.UNKNOWN_REFERENCE, LeaseExpiredError: ExceptionCode.LEASE_EXPIRED,
-                            CancelledError: ExceptionCode.CANCELLED, ProtocolError: ExceptionCode.PROTOCOL_ERROR,
-                            UnauthorizedError: ExceptionCode.UNAUTHORIZED}.get(type(err), ExceptionCode.REMOTE_EXCEPTION)
-                try:
-                    session.send_exception(ExceptionMessage.from_exception(err, code=exc_code, correlation_id=message.correlation_id))
-                except Exception:  # noqa: BLE001
-                    session.logger.exception("could not send exception reply for %s", context.callable_name)
+            self._report_failure(session, message, context, code, notify, err)
+        except (SemanticError, ConfigurationError) as err:
+            # The remote caller is the application layer for this request: it receives the error itself, unchanged,
+            # as the exception reply (decisions D13, MYT-433), and this worker stays alive for the next request.
+            outcome = type(err).__name__
+            self._report_failure(session, message, context, code, notify, err)
+        except BaseException as err:
+            # SystemExit, KeyboardInterrupt or another BaseException from a handler: answer the caller rather than
+            # leave it waiting, then let the exception end this worker (the pool replaces it). SystemExit and
+            # KeyboardInterrupt also end the session.
+            outcome = type(err).__name__
+            self._report_failure(session, message, context, code, notify, err)
+            if isinstance(err, (SystemExit, KeyboardInterrupt)):
+                session.logger.error("%s '%s' raised %s; closing the session", RequestCode(code).name, context.callable_name, outcome)
+                threading.Thread(target=session._teardown_after_flush, args=(SessionClosedError("handler '{}' raised {}".format(context.callable_name, outcome)),),
+                                 name="rpc-{}-teardown-{}".format(session.role, session._short), daemon=True).start()
+            raise
         finally:
             self._log_outcome(session, code, context, time.monotonic() - started, outcome)
+        return
+
+    @staticmethod
+    def _report_failure(session, message, context, code, notify, err: BaseException) -> None:
+        """
+            Sends ``err`` back to the caller as the exception reply of ``message``, or logs it for a one-way request.
+
+            :param session: The session the request arrived on.
+            :param message: The request message.
+            :param context: The call context of the request.
+            :param code: The request code.
+            :param notify: True for a one-way request, which gets no reply.
+            :param err: The error the request ended with.
+        """
+        if notify:
+            session.logger.warning("one-way request %s '%s' raised: %s", RequestCode(code).name, context.callable_name, err)
+            return
+        exc_code = {UnknownReferenceError: ExceptionCode.UNKNOWN_REFERENCE, LeaseExpiredError: ExceptionCode.LEASE_EXPIRED,
+                    CancelledError: ExceptionCode.CANCELLED, ProtocolError: ExceptionCode.PROTOCOL_ERROR,
+                    UnauthorizedError: ExceptionCode.UNAUTHORIZED}.get(type(err), ExceptionCode.REMOTE_EXCEPTION)
+        try:
+            session.send_exception(ExceptionMessage.from_exception(err, code=exc_code, correlation_id=message.correlation_id))
+        except Exception:  # noqa: BLE001
+            session.logger.exception("could not send exception reply for %s", context.callable_name)
         return
 
     @staticmethod

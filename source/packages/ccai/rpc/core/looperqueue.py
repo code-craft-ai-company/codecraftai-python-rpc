@@ -31,6 +31,8 @@ class LooperQueue:
     """
         Thread-safe queue. The semaphore count always equals the number of packets appended and not
         yet popped, which is what makes one wake-up per packet, and therefore shutdown, reliable.
+        ``unfinished`` counts packets pushed and not yet reported done with ``task_done``, so a pool can
+        tell when every worker is busy.
     """
 
     def __init__(self) -> None:
@@ -38,6 +40,7 @@ class LooperQueue:
         self._available = threading.Semaphore(value=0)
         self._lock = threading.RLock()
         self._shutdown = False
+        self._unfinished = 0
         return
 
     @property
@@ -50,6 +53,23 @@ class LooperQueue:
         with self._lock:
             return self._shutdown
 
+    @property
+    def unfinished(self) -> int:
+        """
+            The number of packets pushed and not yet reported done, whether queued or being processed.
+        """
+        with self._lock:
+            return self._unfinished
+
+    def task_done(self) -> None:
+        """
+            Reports that a popped packet has been processed (or dropped).
+        """
+        with self._lock:
+            if self._unfinished > 0:
+                self._unfinished -= 1
+        return
+
     def push_work(self, packet: object) -> int:
         """
             Appends one packet and signals one available packet. Returns the resulting depth.
@@ -58,6 +78,7 @@ class LooperQueue:
             if self._shutdown:
                 raise LooperError("LooperQueue: the queue is shut down, no more work is allowed to be queued.")
             self._queue.append(packet)
+            self._unfinished += 1
             depth = len(self._queue)
         self._available.release()
         return depth
@@ -71,6 +92,7 @@ class LooperQueue:
             if self._shutdown:
                 raise LooperError("LooperQueue: the queue is shut down, no more work is allowed to be queued.")
             self._queue.extend(packets)
+            self._unfinished += len(packets)
             depth = len(self._queue)
         for _ in packets:
             self._available.release()

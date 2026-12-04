@@ -36,11 +36,17 @@ worker.
 
 ### Pool Growth
 
-`LooperPool.push_work` pushes to the queue, reads the returned depth, and if the depth exceeds
-the high-water mark and the worker count is below the maximum, starts one more looper under the
-pool lock. Growth is one worker per push so a burst cannot over-provision. The pool never shrinks
-on its own; `shutdown` is the only way workers exit. This matches the sessions' usage, where the
-pool lives as long as the connection.
+`LooperPool.push_work` pushes to the queue, reads the returned depth, and if no worker is idle or
+the depth exceeds the high-water mark, and the worker count is below the maximum, starts one more
+looper under the pool lock. "No worker is idle" is read from the queue's `unfinished` count
+(packets pushed and not yet reported done with `task_done`, which each looper calls after
+`loop`): more unfinished packets than workers means a packet is waiting with every worker busy.
+Growing on that condition, not only past the high-water mark, is what keeps concurrent
+re-entrant chains from deadlocking below `max_loopers` (MYT-091). Growth is one worker per push
+so a burst cannot over-provision. A looper whose thread is ended by a BaseException escaping
+`loop` is replaced while the pool runs (MYT-433). The pool never shrinks on its own; `shutdown`
+is the only way workers exit. This matches the sessions' usage, where the pool lives as long as
+the connection.
 
 ### Shutdown Sequence
 

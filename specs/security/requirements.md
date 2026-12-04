@@ -60,6 +60,13 @@ so that anything on the network cannot call my service.
 6. THE client SHALL raise `UnauthorizedError` from `connect` when the server rejects it.
 7. THE server SHALL apply the connection timeout to the HELLO exchange so an unauthenticated
    peer cannot hold a session open indefinitely.
+8. THE RpcSocketServer SHALL run the transport upgrade (TLS handshake) of each accepted connection
+   on its own thread, bounded by the connection timeout, so a slow or silent peer never holds up
+   the accept loop.
+9. THE RpcSocketServer SHALL limit frames from a peer that has not completed HELLO to
+   `PRE_HELLO_MAX_MESSAGE_SIZE` (64 KiB, or the configured maximum when smaller).
+10. THE RpcSocketServer SHALL accept an optional `max_sessions` (default `None`, no cap) and close
+    connections accepted beyond it.
 
 ### Requirement 3: Safe Decoding and Reference Isolation
 
@@ -80,6 +87,12 @@ surface.
    type is decorated with `mutable_service`.
 5. THE Wire Protocol maximum message size SHALL be configurable per server so that an operator
    can bound memory used by a single frame.
+6. THE codec SHALL rebuild a remote exception as its own type only for `Exception` subclasses and
+   the suite's `SemanticError` and `ConfigurationError` (never downgraded); any other
+   `BaseException` named by a peer (SystemExit, KeyboardInterrupt, GeneratorExit, ...) SHALL arrive
+   as `RemoteError` carrying `remote_type_name`.
+7. THE codec SHALL bound every varint to 10 bytes, and an INT value to 1024 varint bytes, so a
+   peer cannot make decoding take quadratic time.
 
 ### Requirement 4: Audit
 

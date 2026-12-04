@@ -10,17 +10,18 @@ __author__ = "Myron Walker"
 __copyright__ = "Copyright 2025, Code Craft AI LLC"
 __credits__ = []
 
-import threading
-import time
+from typing import Optional
 
-from ccai.rpc.errors import ProtocolError, UnauthorizedError
+import threading
+
+from ccai.rpc.errors import ConnectionTimeout, ProtocolError, UnauthorizedError
 from ccai.rpc.core.protocol.constants import MIN_SUPPORTED_VERSION, PROTOCOL_VERSION, ExceptionCode, RequestCode
 from ccai.rpc.core.protocol.header import MessageHeader
 from ccai.rpc.core.protocol.messages import ExceptionMessage, Message, ReplyHello
-from ccai.rpc.core.session.base import DuplexSessionBase
+from ccai.rpc.core.session.base import TEARDOWN_FLUSH_SECONDS, DuplexSessionBase
 
 # How long a refused session waits for its exception reply to leave the outbound queue before the transport closes.
-REFUSAL_FLUSH_SECONDS = 0.5
+REFUSAL_FLUSH_SECONDS = TEARDOWN_FLUSH_SECONDS
 
 
 class DuplexServerSession(DuplexSessionBase):
@@ -28,15 +29,52 @@ class DuplexServerSession(DuplexSessionBase):
         The server end of a connection. No request other than HELLO or PING is dispatched until the peer has
         completed HELLO (and passed the authenticator, when one is configured). A request before HELLO, a rejected
         credential, a failed version negotiation or a repeated HELLO is answered with an exception reply, and the
-        session stops reading frames and tears itself down.
+        session stops reading frames and tears itself down. A peer that has not completed HELLO within the
+        aspects' ``connection_timeout`` is disconnected.
     """
 
     role = "server"
 
-    def __init__(self, *args, on_hello=None, **kwargs) -> None:
+    def __init__(self, *args, on_hello=None, post_hello_max_message_size: Optional[int] = None, **kwargs) -> None:
+        """
+            :param on_hello: Called on a dispatch worker with this session once HELLO has completed.
+            :param post_hello_max_message_size: When given, the transport's ``max_message_size`` is raised to this
+                                                value as HELLO completes, so a small limit can apply before it.
+        """
         super().__init__(*args, **kwargs)
         self._on_hello = on_hello
+        self._post_hello_max_message_size = post_hello_max_message_size
         self.hello_done = threading.Event()
+        self._hello_timer: Optional[threading.Timer] = None
+        return
+
+    def start(self) -> None:
+        super().start()
+        timeout = self._aspects.connection_timeout
+        self._hello_timer = threading.Timer(timeout, self._hello_deadline_passed, args=(timeout,))
+        self._hello_timer.name = "rpc-{}-hello-deadline-{}".format(self.role, self._short)
+        self._hello_timer.daemon = True
+        self._hello_timer.start()
+        return
+
+    def _hello_deadline_passed(self, timeout: float) -> None:
+        """
+            Runs when ``connection_timeout`` has passed since the session started: disconnects a peer that has not
+            completed HELLO.
+
+            :param timeout: The HELLO deadline in seconds, for the log and the close reason.
+        """
+        if self.hello_done.is_set() or self._closing or self._closed:
+            return
+        self.logger.warning("disconnecting %s: no HELLO within %ss", self.remote_address, timeout)
+        self._receive_stopped = True
+        self._teardown(ConnectionTimeout("peer {} did not complete HELLO within {}s".format(self.remote_address, timeout)))
+        return
+
+    def _teardown(self, reason: BaseException, timeout: Optional[float] = 5.0) -> None:
+        if self._hello_timer is not None and self._hello_timer is not threading.current_thread():
+            self._hello_timer.cancel()
+        super()._teardown(reason, timeout=timeout)
         return
 
     def _admit_request(self, header: MessageHeader) -> bool:
@@ -74,20 +112,6 @@ class DuplexServerSession(DuplexSessionBase):
                          daemon=True).start()
         return
 
-    def _teardown_after_flush(self, reason: BaseException) -> None:
-        """
-            Waits, off the receive thread, for the outbound queue to drain (bounded by REFUSAL_FLUSH_SECONDS) so the
-            exception reply reaches the peer, then tears the session down.
-
-            :param reason: The close reason recorded by the teardown.
-        """
-        deadline = time.monotonic() + REFUSAL_FLUSH_SECONDS
-        while self._outbound.depth > 0 and time.monotonic() < deadline:
-            time.sleep(0.01)
-        time.sleep(0.02)     # the transmit thread has popped the last frame; give it time to write it
-        self._teardown(reason)
-        return
-
     def _handle_hello_frame(self, frame: bytes, header) -> None:
         if self.hello_done.is_set():
             self.logger.warning("refusing a repeated HELLO from %s", self.remote_address)
@@ -120,6 +144,10 @@ class DuplexServerSession(DuplexSessionBase):
         self.peer_session_id = message.session_id
         self.peer_context = dict(message.context or {})
         self.logger.extra["peer_session_id"] = str(self.peer_session_id)
+        if self._post_hello_max_message_size is not None:
+            self._transport.max_message_size = self._post_hello_max_message_size
+        if self._hello_timer is not None:
+            self._hello_timer.cancel()
         self.send_reply(ReplyHello(chosen_version=chosen, session_id=self.session_id, lease_duration=self._aspects.lease_duration,
                                    heartbeat_interval=self._aspects.heartbeat_interval, correlation_id=header.correlation_id))
         self.hello_done.set()

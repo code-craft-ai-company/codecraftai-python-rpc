@@ -23,6 +23,7 @@ from ccai.rpc.errors import (
     CancelledError,
     CompletionTimeout,
     LeaseExpiredError,
+    LooperError,
     ProtocolError,
     SessionClosedError,
     SessionError,
@@ -56,6 +57,10 @@ from ccai.rpc.core.session.heartbeat import HeartbeatMonitor
 from ccai.rpc.core.transport.base import Transport
 
 wire_logger = logging.getLogger("ccai.rpc.wire")
+
+# How long a session that ends itself after a final exception reply waits for that reply to leave the outbound queue
+# before the transport closes.
+TEARDOWN_FLUSH_SECONDS = 0.5
 
 _request_context = threading.local()
 
@@ -305,6 +310,20 @@ class DuplexSessionBase:
                 self.logger.exception("on_closed callback raised")
         return
 
+    def _teardown_after_flush(self, reason: BaseException) -> None:
+        """
+            Waits, off the receive thread, for the outbound queue to drain (bounded by TEARDOWN_FLUSH_SECONDS) so a
+            final exception reply reaches the peer, then tears the session down.
+
+            :param reason: The close reason recorded by the teardown.
+        """
+        deadline = time.monotonic() + TEARDOWN_FLUSH_SECONDS
+        while self._outbound.depth > 0 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        time.sleep(0.02)     # the transmit thread has popped the last frame; give it time to write it
+        self._teardown(reason)
+        return
+
     def __enter__(self):
         return self
 
@@ -337,8 +356,60 @@ class DuplexSessionBase:
         future = RemoteFuture(self, waiter, getattr(message, "callable_name", type(message).__name__), timeout, unwrap=unwrap)
         with self._lock:
             self._futures[message.correlation_id] = future
-        self._send_registered(message, waiter)
+        try:
+            self._send_registered(message, waiter)
+        except BaseException:
+            self.forget_future(message.correlation_id)
+            raise
         return future
+
+    def forget_future(self, correlation_id: uuid.UUID) -> None:
+        """
+            Drops a completed or failed asynchronous call from the session's table of outstanding futures.
+
+            :param correlation_id: The correlation id of the call.
+        """
+        with self._lock:
+            self._futures.pop(correlation_id, None)
+        return
+
+    def expire_overdue_futures(self) -> None:
+        """
+            Fails, with CompletionTimeout, every asynchronous call whose deadline has passed without a reply, the
+            way a synchronous call times out. Called from the heartbeat. A reply that arrives later is discarded.
+        """
+        now = time.monotonic()
+        overdue = []
+        with self._lock:
+            for correlation_id, future in list(self._futures.items()):
+                if future.deadline is None or now - future.started_at <= future.deadline:
+                    continue
+                waiter = self._waiters.pop(correlation_id, None)
+                self._futures.pop(correlation_id, None)
+                if waiter is not None:              # whoever pops the waiter completes it
+                    overdue.append((future, waiter))
+        for future, waiter in overdue:
+            self.counters["timeouts"] += 1
+            waiter.fail(CompletionTimeout("no reply to '{}' from session {} within {}s; {}".format(
+                future.callable_name, self.peer_session_id, future.deadline, self._pool_summary())))
+        return
+
+    def run_off_receive_thread(self, work: Callable[[], None]) -> None:
+        """
+            Runs ``work`` on a dispatch worker, or on a short-lived thread when the dispatch pool is not running, so
+            the receive thread never runs decoding or user callbacks.
+
+            :param work: The callable to run.
+        """
+        pool = self._pool
+        if pool is not None and pool.is_running:
+            try:
+                pool.push_work(work)
+                return
+            except LooperError:
+                pass            # the pool shut down after the check; run the work on its own thread instead
+        threading.Thread(target=work, name="rpc-{}-complete-{}".format(self.role, self._short), daemon=True).start()
+        return
 
     def send_request(self, message: Message, timeout: Optional[float] = None) -> Message:
         """

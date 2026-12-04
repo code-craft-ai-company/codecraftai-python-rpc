@@ -39,8 +39,8 @@ callback, so that I can reason about locks and blocking in my listener code.
    blocked in `send_request` on the same session.
 3. THE dispatch pool SHALL be sized so that at least `min_loopers` callbacks can execute
    concurrently, with `min_loopers` and `max_loopers` taken from the session's aspects.
-4. WHEN every dispatch worker is busy and the queue depth exceeds the high-water mark, THE
-   Session SHALL grow the pool up to `max_loopers`.
+4. WHEN a request is queued while no dispatch worker is idle, or the queue depth exceeds the
+   high-water mark, THE Session SHALL grow the pool up to `max_loopers`.
 5. WHEN the pool is at `max_loopers` and all workers are busy, THE Session SHALL queue further
    callbacks and SHALL log a warning naming the queue depth once per `retry_logging_interval`.
 

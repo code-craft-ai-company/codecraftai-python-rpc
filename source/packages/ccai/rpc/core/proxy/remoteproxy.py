@@ -235,7 +235,18 @@ class RemoteProxy:
         return self
 
     def __exit__(self, exc_type, exc, tb):
-        return self._call("__exit__", (None, None, None), {})
+        """
+            Forwards the end of a with-block to the remote ``__exit__``. A class object and a traceback cannot
+            travel by value, so the remote side receives ``(type_name, exc, None)``: ``type_name`` is the
+            exception's ``"module.qualname"`` string, ``exc`` the exception rebuilt on the far side, and the
+            traceback is always None. A clean exit forwards ``(None, None, None)``. The local exception is
+            suppressed only when the remote ``__exit__`` saw it and returned a truthy value.
+        """
+        if exc is None:
+            self._call("__exit__", (None, None, None), {})
+            return False
+        type_name = "{}.{}".format(type(exc).__module__, type(exc).__qualname__)
+        return bool(self._call("__exit__", (type_name, exc, None), {}))
 
     def __bool__(self) -> bool:
         return True

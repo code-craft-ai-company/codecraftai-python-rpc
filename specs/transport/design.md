@@ -44,9 +44,15 @@ A wrapper holds an inner transport and forwards by default. The fault injector o
    frame avoids repeated allocation; a zero-length read is the unambiguous close signal.
 3. **One send lock, no receive lock** — the session guarantees a single receive thread, but
    several threads may want to send. Serialising sends keeps frames from interleaving.
-4. **Timeouts are the socket's** — `receive_frame` sets the socket timeout; a `socket.timeout`
-   between frames surfaces as `TimeoutError`; partially read bytes are kept in the instance so
-   a retry continues the same frame.
+4. **The receive timeout is a readiness poll** — the socket stays blocking and `receive_frame`
+   waits for it to become readable with a selector (a TLS socket's already-decrypted `pending()`
+   bytes count as readable); no data within the timeout surfaces as `TimeoutError`, and partially
+   read bytes are kept in the instance so a retry continues the same frame. The receive timeout
+   was originally applied with `settimeout`, which also bounded `sendall` and closed the
+   transport whenever a frame took longer than it to send (MYT-092). Sends have no timeout: a dead
+   peer is detected by the session heartbeat and inactivity timeout, which close the transport.
+   `handshake_timeout` (default: the receive timeout) bounds `upgrade`, for example a TLS
+   handshake.
 5. **`socketpair` for in-process tests** — real socket semantics with no port allocation or
    firewall involvement, and it works on all three platforms since Python 3.5.
 6. **Wrappers rather than flags** — TLS and fault injection compose without touching the socket
@@ -89,7 +95,9 @@ class Transport(ABC):
 
 ```python
 class DuplexSocketIO(Transport):
-    def __init__(self, sock: socket.socket, receive_timeout: Optional[float] = None) -> None
+    def __init__(self, sock: socket.socket, receive_timeout: Optional[float] = None,
+                 max_message_size: int = DEFAULT_MAX_MESSAGE_SIZE, handshake_timeout: Optional[float] = None) -> None
+    max_message_size: int        # settable, applies from the next frame header
 ```
 
 ### FaultInjectingTransport

@@ -27,20 +27,29 @@ class TargetLane:
     def run(self, work: Callable[[], None]) -> None:
         """
             Runs ``work`` now if the lane is free, otherwise queues it for the worker holding the lane, which
-            drains the queue before releasing. Callers therefore never block on the lane.
+            drains the queue before releasing. Callers therefore never block on the lane. When a BaseException
+            escapes a work item, the lane is released and the exception propagates; work still queued stays
+            queued, in order, and runs ahead of the next item that arrives.
         """
         with self._lock:
             if self._busy:
                 self._fifo.append(work)
                 return
             self._busy = True
-        current = work
+            if self._fifo:
+                # left behind by a holder that a BaseException ended; keep arrival order
+                self._fifo.append(work)
+                current = self._fifo.pop(0)
+            else:
+                current = work
         while True:
+            finished = False
             try:
                 current()
+                finished = True
             finally:
                 with self._lock:
-                    if self._fifo:
+                    if finished and self._fifo:
                         current = self._fifo.pop(0)
                         continue_ = True
                     else:

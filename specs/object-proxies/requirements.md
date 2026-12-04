@@ -79,7 +79,10 @@ remote code reads like local code.
    `proxy.method(args)` performs exactly one round trip.
 5. THE RemoteProxy SHALL forward `__len__`, `__iter__`, `__contains__`, `__getitem__`,
    `__setitem__`, `__delitem__`, `__enter__` and `__exit__` as calls to the corresponding dunder
-   methods on the target.
+   methods on the target. `__exit__` SHALL forward `(type_name, exc, None)` for a with-block that
+   raised, where `type_name` is the exception's `"module.qualname"` string and `exc` the exception by
+   value, and `(None, None, None)` for a clean exit; the local exception SHALL be suppressed only when
+   the remote `__exit__` returned a truthy value for it.
 6. THE RemoteProxy SHALL NOT forward `__repr__`; it SHALL return a local representation naming
    the remote type, reference id and peer session id.
 7. THE RemoteProxy SHALL forward `__eq__` and `__hash__` based on reference id and session id so

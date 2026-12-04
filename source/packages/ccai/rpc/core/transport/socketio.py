@@ -12,6 +12,7 @@ __credits__ = []
 
 from typing import Optional, Tuple
 
+import selectors
 import socket
 import struct
 import threading
@@ -23,14 +24,28 @@ from ccai.rpc.core.transport.base import Transport, Upgrader
 
 RECV_CHUNK = 64 * 1024
 
+# poll() has no descriptor-number limit and needs no descriptor of its own; Windows has only select().
+_ReadinessSelector = getattr(selectors, "PollSelector", selectors.SelectSelector)
+
 
 class DuplexSocketIO(Transport):
+    """
+        Length-prefixed frames over a connected socket. The socket itself stays blocking: ``receive_timeout``
+        only bounds how long ``receive_frame`` waits for the socket to become readable (TimeoutError keeps the
+        partial frame), and ``send_frame`` is never bounded by it, so a large frame to a slow reader is delivered
+        rather than cut off. A dead peer is detected by the session's heartbeat and inactivity timeout, which
+        close the transport and so end a blocked send. ``handshake_timeout`` bounds ``upgrade`` (for example a TLS
+        handshake); it defaults to ``receive_timeout``.
+    """
 
     def __init__(self, sock: socket.socket, receive_timeout: Optional[float] = None,
-                 max_message_size: int = DEFAULT_MAX_MESSAGE_SIZE) -> None:
+                 max_message_size: int = DEFAULT_MAX_MESSAGE_SIZE, handshake_timeout: Optional[float] = None) -> None:
         self._sock = sock
         self._send_lock = threading.Lock()
         self._max_message_size = max_message_size
+        self._receive_timeout = receive_timeout
+        self._handshake_timeout = handshake_timeout if handshake_timeout is not None else receive_timeout
+        self._selector = None
         self._open = True
         self._released = False
         self._pending = bytearray()      # bytes of the frame currently being read, kept across timeouts
@@ -47,7 +62,20 @@ class DuplexSocketIO(Transport):
         except OSError:
             self._local = ("", 0)
             self._remote = ("", 0)
-        sock.settimeout(receive_timeout)
+        sock.settimeout(None)
+        return
+
+    @property
+    def max_message_size(self) -> int:
+        return self._max_message_size
+
+    @max_message_size.setter
+    def max_message_size(self, value: int) -> None:
+        """
+            Changes the largest frame accepted from the next frame header on, for example a small limit until the
+            peer has completed HELLO.
+        """
+        self._max_message_size = value
         return
 
     @property
@@ -97,6 +125,8 @@ class DuplexSocketIO(Transport):
         """
         while len(self._pending) < needed:
             want = min(needed - len(self._pending), RECV_CHUNK)
+            if self._receive_timeout is not None and not self._wait_readable(self._receive_timeout):
+                raise TimeoutError("no data received within the receive timeout")
             try:
                 chunk = self._sock.recv(want)
             except socket.timeout:
@@ -111,6 +141,28 @@ class DuplexSocketIO(Transport):
             self._pending.extend(chunk)
         return
 
+    def _wait_readable(self, timeout: float) -> bool:
+        """
+            Waits up to ``timeout`` seconds for the socket to have data to read. A TLS socket may already hold
+            decrypted bytes that the descriptor does not show, so those count as readable first.
+
+            :param timeout: The maximum number of seconds to wait.
+
+            :returns: True when a recv will find data (or the end of the stream), False on timeout.
+        """
+        pending = getattr(self._sock, "pending", None)
+        if pending is not None and pending() > 0:
+            return True
+        try:
+            if self._selector is None:
+                self._selector = _ReadinessSelector()
+                self._selector.register(self._sock, selectors.EVENT_READ)
+            ready = self._selector.select(timeout)
+        except (OSError, ValueError):
+            # the socket was closed by another thread; the recv that follows reports it as a closed transport
+            return True
+        return len(ready) > 0
+
     def close(self) -> None:
         """
             Closes the socket. Safe to call more than once, and it always releases the descriptor even when
@@ -120,6 +172,8 @@ class DuplexSocketIO(Transport):
         if self._released:
             return
         self._released = True
+        if self._selector is not None:
+            self._selector.close()
         try:
             self._sock.shutdown(socket.SHUT_RDWR)
         except OSError:
@@ -135,5 +189,14 @@ class DuplexSocketIO(Transport):
         return
 
     def upgrade(self, upgrader: Upgrader) -> None:
+        """
+            Replaces the socket with ``upgrader(socket)``, for example a TLS-wrapped socket. The handshake is
+            bounded by ``handshake_timeout``; the upgraded socket is left blocking like the original.
+        """
+        if self._selector is not None:
+            self._selector.close()
+            self._selector = None
+        self._sock.settimeout(self._handshake_timeout)
         self._sock = upgrader(self._sock)
+        self._sock.settimeout(None)
         return

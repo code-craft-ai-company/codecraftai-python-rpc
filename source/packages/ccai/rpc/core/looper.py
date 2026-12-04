@@ -10,7 +10,7 @@ __author__ = "Myron Walker"
 __copyright__ = "Copyright 2025, Code Craft AI LLC"
 __credits__ = []
 
-from typing import Optional
+from typing import Callable, Optional
 
 import logging
 import threading
@@ -39,6 +39,7 @@ class Looper:
         self._stop_requested = False
         self._thread = None
         self._exit_gate = None
+        self._abnormal_exit_callback = None
         return
 
     @property
@@ -74,6 +75,17 @@ class Looper:
         start_gate.wait()
         return
 
+    def set_abnormal_exit_callback(self, callback: Optional[Callable[["Looper"], None]]) -> None:
+        """
+            Sets a callable invoked on the looper's thread when the thread is about to exit because an exception
+            that is not an :class:`Exception` (a BaseException) escaped ``loop``. The exception still propagates
+            and ends the thread; a :class:`LooperPool` uses the callback to start a replacement worker.
+
+            :param callback: Called with this looper, or None to clear it.
+        """
+        self._abnormal_exit_callback = callback
+        return
+
     def stop(self) -> None:
         """
             Requests exit. The thread leaves its loop when the next packet arrives.
@@ -92,16 +104,24 @@ class Looper:
     def _loop_entry(self, start_gate: threading.Event) -> None:
         self._running = True
         start_gate.set()
+        clean_exit = False
         try:
             while True:
                 packet = self._queue.pop()
                 if isinstance(packet, LooperQueueShutdown) or packet is None or self._stop_requested:
+                    if packet is not None and not isinstance(packet, LooperQueueShutdown):
+                        self._queue.task_done()
                     break
                 try:
                     self.loop(packet)
                 except Exception:
                     logger.exception("Looper %s: unhandled exception processing packet %r", self.name, packet)
+                finally:
+                    self._queue.task_done()
+            clean_exit = True
         finally:
             self._running = False
             self._exit_gate.set()
+            if not clean_exit and self._abnormal_exit_callback is not None:
+                self._abnormal_exit_callback(self)
         return

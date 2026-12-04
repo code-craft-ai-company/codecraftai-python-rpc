@@ -40,7 +40,9 @@ class Progress:
 class RemoteFuture(Generic[T]):
     """
         The result of an asynchronous remote call. Completed by the session when the reply or exception
-        arrives, failed when the session closes, cancellable cooperatively.
+        arrives, failed when the session closes or when no reply has arrived by ``deadline`` seconds after
+        ``started_at``, cancellable cooperatively. Decoding the reply and running done callbacks happen on a
+        dispatch worker, never on the session's receive thread.
     """
 
     def __init__(self, session, waiter, callable_name: str, deadline: Optional[float], unwrap: bool = False) -> None:
@@ -59,7 +61,7 @@ class RemoteFuture(Generic[T]):
         self._result = None
         self._exception = None
         self._resolved = False
-        waiter.on_complete = self._on_complete
+        waiter.on_complete = self._schedule_completion
         return
 
     # --------------------------------------------------------------- completion
@@ -75,6 +77,15 @@ class RemoteFuture(Generic[T]):
                 if isinstance(err, CancelledError):
                     self._cancelled = True
             self._resolved = True
+        return
+
+    def _schedule_completion(self) -> None:
+        """
+            Called by the waiter, possibly on the receive thread, when the reply arrives or the call fails: the
+            session forgets the future and hands decoding and the done callbacks to a dispatch worker.
+        """
+        self._session.forget_future(self.correlation_id)
+        self._session.run_off_receive_thread(self._on_complete)
         return
 
     def _on_complete(self) -> None:
