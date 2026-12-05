@@ -31,9 +31,10 @@ Authenticator = Callable[[bytes, Tuple[str, int]], Optional[str]]
 
 _live_servers = set()
 
-# How long the accept loop pauses after accept() fails while serving; descriptor exhaustion gets a longer pause.
-ACCEPT_RETRY_SECONDS = 0.1
-ACCEPT_RETRY_EXHAUSTED_SECONDS = 0.5
+# The default pauses of the accept loop after accept() fails while serving; descriptor exhaustion gets a longer pause.
+# The pauses in effect come from the server's aspects (``accept_retry_interval``, ``accept_retry_exhausted_interval``).
+ACCEPT_RETRY_SECONDS = DEFAULT_RPC_ASPECTS.accept_retry_interval
+ACCEPT_RETRY_EXHAUSTED_SECONDS = DEFAULT_RPC_ASPECTS.accept_retry_exhausted_interval
 _DESCRIPTOR_EXHAUSTION = {errno.EMFILE, errno.ENFILE, errno.ENOBUFS, errno.ENOMEM}
 
 
@@ -149,12 +150,17 @@ class RpcSocketServer:
             except OSError as err:
                 if not self._serving:
                     break       # stop() closed the listening socket
-                # A transient failure (descriptor limit, aborted connection, no buffers) must not end the loop.
+                # Whether a failure while serving is transient, and how long to pause, is the application's call
+                # through the aspects; a failure they do not allow ends the loop and propagates.
+                pause = self._accept_retry_pause(err)
+                if pause is None:
+                    self.logger.error("accept() on %s failed, the accept loop is ending: %s", self._bound, err)
+                    raise
                 now = time.monotonic()
                 if last_logged is None or now - last_logged >= self._aspects.retry_logging_interval:
                     last_logged = now
                     self.logger.warning("accept() on %s failed, retrying: %s", self._bound, err)
-                time.sleep(ACCEPT_RETRY_EXHAUSTED_SECONDS if err.errno in _DESCRIPTOR_EXHAUSTION else ACCEPT_RETRY_SECONDS)
+                time.sleep(pause)
                 continue
             if not self._serving:
                 self._close_socket(client_sock)      # the wake-up connection made by stop()
@@ -171,6 +177,25 @@ class RpcSocketServer:
             threading.Thread(target=self._handshake, args=(client_sock, addr),
                              name="rpc-server-handshake-{}".format(self._bound[1]), daemon=True).start()
         return
+
+    def _accept_retry_pause(self, err: OSError) -> Optional[float]:
+        """
+            Decides, from the server's aspects, whether the accept loop may continue after ``accept()`` raised
+            ``err`` while serving.
+
+            :param err: The error ``accept()`` raised.
+
+            :returns: The seconds to pause before accepting again, or ``None`` when the aspects do not allow the
+                      loop to continue and the error must propagate.
+        """
+        rtnval = None
+        aspects = self._aspects
+        if aspects.accept_retry and (aspects.accept_retry_errnos is None or err.errno in aspects.accept_retry_errnos):
+            if err.errno in _DESCRIPTOR_EXHAUSTION:
+                rtnval = aspects.accept_retry_exhausted_interval
+            else:
+                rtnval = aspects.accept_retry_interval
+        return rtnval
 
     def _handshake(self, client_sock: socket.socket, addr) -> None:
         """

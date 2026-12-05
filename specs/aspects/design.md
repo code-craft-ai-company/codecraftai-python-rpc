@@ -21,6 +21,8 @@ AspectsRpc
   lease_duration                                         -> LeasePolicy (server side)
   dispatch_min_workers, dispatch_max_workers, highwater  -> session LooperPool
   logging_pattern, retry_logging_interval, logger_name   -> session and dispatch logging
+  accept_retry, accept_retry_errnos,                     -> RpcSocketServer accept loop: whether a failed
+  accept_retry_interval, accept_retry_exhausted_interval    accept() while serving continues, and the pause
 ```
 
 ### Override Resolution
@@ -81,7 +83,11 @@ class AspectsRpc(Aspects):
                  dispatch_max_workers: int = 8,
                  dispatch_highwater: int = 4,
                  logging_pattern: LoggingPattern = LoggingPattern.FAILURE_ONLY,
-                 retry_logging_interval: float = 5.0) -> None
+                 retry_logging_interval: float = 5.0,
+                 accept_retry: bool = True,
+                 accept_retry_errnos: Optional[Iterable[int]] = None,
+                 accept_retry_interval: float = 0.1,
+                 accept_retry_exhausted_interval: float = 0.5) -> None
     def replace(self, **changes) -> "AspectsRpc"
     def flatten(self) -> dict
     @classmethod

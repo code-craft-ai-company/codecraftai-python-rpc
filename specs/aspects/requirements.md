@@ -36,7 +36,11 @@ define a few named configurations and reuse them across calls.
    `max_attempts` and `logger_name` as defined by the base class.
 2. THE AspectsRpc class SHALL add `heartbeat_interval`, `inactivity_timeout`,
    `lease_duration`, `dispatch_min_workers`, `dispatch_max_workers`, `dispatch_highwater`,
-   `logging_pattern` and `retry_logging_interval`.
+   `logging_pattern` and `retry_logging_interval`, and the accept-loop fields `accept_retry`,
+   `accept_retry_errnos` (`None` for every errno), `accept_retry_interval` and
+   `accept_retry_exhausted_interval` (D31: the application decides whether the server's accept loop
+   continues after a failed `accept()`, for which errnos, and how long it pauses; defaults continue for
+   every errno with 0.1 s, or 0.5 s for EMFILE/ENFILE/ENOBUFS/ENOMEM; anything else propagates).
 3. THE AspectsRpc class SHALL be immutable after construction and SHALL raise
    `AttributeError` on assignment.
 4. THE AspectsRpc class SHALL validate at construction that every timeout and interval is
